@@ -1,0 +1,647 @@
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from typing import Optional
+
+from PySide6.QtCore import Qt, QMimeData, QUrl, QSize, QRect, QFileInfo, Signal, QPoint, QEventLoop
+from PySide6.QtGui import (
+    QFont,
+    QDragEnterEvent,
+    QDropEvent,
+    QPainter,
+    QIcon,
+    QDrag,
+    QColor,
+)
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QPushButton,
+    QSplitter,
+    QVBoxLayout,
+    QWidget,
+    QStyleOptionButton,
+    QStyle,
+    QFileIconProvider,
+    QDialog,
+    QDialogButtonBox,
+    QLineEdit,
+    QColorDialog,
+    QSpinBox,
+    QFormLayout,
+)
+
+
+@dataclass
+class TabDefinition:
+    """Definisce una scheda visibile all'utente."""
+
+    title: str
+    description: str
+    accent: str
+    preferred_width: int = 320
+    area: Optional[QRect] = None
+
+
+class TransparentTabsWindow(QWidget):
+    """Finestra principale con pannelli trasparenti apribili/chiudibili."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._tab_buttons: list[QPushButton] = []
+        self._panels: list[TabPanel] = []
+        self._tabs_container_layout: Optional[QVBoxLayout] = None
+        self._tabs_container_widget: Optional[QWidget] = None
+        self._splitter: Optional[QSplitter] = None
+        self._add_button: Optional[QPushButton] = None
+        self._tab_counter = 1
+        self._collapsed_width = 56
+        self._panel_width = 320
+        self._accent_palette = [
+            "#7cc7ff",
+            "#c0ffee",
+            "#f6b26b",
+            "#b6d7a8",
+            "#d5a6bd",
+            "#ffe599",
+        ]
+
+        self._tabs: list[TabDefinition] = []
+
+        self._setup_window()
+        self._build_layout()
+        self._create_initial_desktop_tab()
+
+    def _setup_window(self) -> None:
+        self.setWindowTitle("Finestra Tabs Prototype")
+        self.setWindowFlags(
+            Qt.FramelessWindowHint
+            | Qt.WindowStaysOnTopHint
+            | Qt.Tool
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.resize(self._collapsed_width + 24, 520)
+        self._align_to_right()
+
+        self.setStyleSheet(
+            """
+            QWidget {
+                color: #0f1113;
+                font-family: 'Segoe UI', sans-serif;
+            }
+            QPushButton#tabButton {
+                border: 2px solid rgba(0, 0, 0, 0.75);
+                border-radius: 12px 0 0 12px;
+                padding: 8px 6px;
+                text-align: center;
+                color: #0f1113;
+                font-weight: 700;
+                margin-right: -1px; /* unisce visivamente tab e pannello */
+            }
+            QPushButton#tabButton:hover {
+                background-color: rgba(255, 255, 255, 0.92);
+            }
+            QPushButton#tabButton:checked {
+                border: 2px solid rgba(0, 0, 0, 0.9);
+                border-right: 0px;
+            }
+            QFrame#tabPanel {
+                border: 2px solid rgba(0, 0, 0, 0.65);
+                border-radius: 0 14px 14px 0;
+                background-color: rgba(240, 240, 240, 0.9);
+            }
+            QLabel#tabTitle {
+                font-size: 17px;
+                font-weight: 700;
+            }
+            QLabel#tabDescription {
+                font-size: 12px;
+                color: rgba(0, 0, 0, 0.8);
+            }
+            """
+        )
+
+    def _build_layout(self) -> None:
+        outer_layout = QHBoxLayout(self)
+        outer_layout.setContentsMargins(0, 0, 0, 0)
+        outer_layout.setSpacing(0)
+
+        self._tabs_container_layout = QVBoxLayout()
+        self._tabs_container_layout.setSpacing(6)
+        self._tabs_container_layout.setContentsMargins(0, 0, 0, 0)
+
+        self._font = QFont()
+        self._font.setPointSize(10)
+
+        self._tabs_container_widget = QWidget()
+        self._tabs_container_widget.setLayout(self._tabs_container_layout)
+        self._tabs_container_widget.setFixedWidth(self._collapsed_width)
+        self._tabs_container_widget.setStyleSheet("background-color: transparent;")
+        outer_layout.addWidget(self._tabs_container_widget, 0, Qt.AlignRight | Qt.AlignTop)
+
+        self._splitter = QSplitter(Qt.Horizontal)
+        self._splitter.setChildrenCollapsible(False)
+        self._splitter.setHandleWidth(1)
+        self._splitter.setStyleSheet(
+            """
+            QSplitter::handle {
+                background-color: transparent;
+            }
+            """
+        )
+        self._splitter.setEnabled(False)  # disabilita il ridimensionamento manuale
+        outer_layout.addWidget(self._splitter, 1)
+
+        self._add_plus_button()
+
+    def _create_panel(self, tab: TabDefinition) -> QFrame:
+        panel = TabPanel(accent_color=tab.accent)
+        panel.setMinimumWidth(tab.preferred_width)
+        title = QLabel(tab.title)
+        title.setObjectName("tabTitle")
+        title.setStyleSheet(f"color: {tab.accent};")
+
+        description = QLabel(tab.description)
+        description.setObjectName("tabDescription")
+        description.setWordWrap(True)
+
+        panel.header_layout.addWidget(title)
+        panel.header_layout.addWidget(description)
+        return panel
+
+    def _create_initial_desktop_tab(self) -> None:
+        desktop_tab = TabDefinition(
+            "Desktop",
+            "Visualizza le icone correnti del desktop.",
+            "#7cc7ff",
+        )
+        self._add_tab(desktop_tab)
+        self._update_width()
+
+    def _add_tab(self, tab: TabDefinition) -> None:
+        assert self._tabs_container_layout is not None
+        button = VerticalTabButton(tab.title)
+        button.setObjectName("tabButton")
+        button.setCheckable(True)
+        button.setFont(self._font)
+        button.setMinimumSize(48, 100)
+        button.setMaximumWidth(self._collapsed_width)
+        button.setStyleSheet(self._tab_style(tab.accent))
+        button.setContextMenuPolicy(Qt.CustomContextMenu)
+        index = len(self._tabs)
+        button.clicked.connect(lambda checked=False, i=index: self._handle_tab_clicked(i))
+        button.customContextMenuRequested.connect(lambda pos, i=index: self._open_preferences(i))
+
+        if self._add_button is not None:
+            insert_position = self._tabs_container_layout.indexOf(self._add_button)
+            if insert_position < 0:
+                insert_position = self._tabs_container_layout.count()
+        else:
+            insert_position = self._tabs_container_layout.count()
+        self._tabs_container_layout.insertWidget(insert_position, button)
+
+        self._tab_buttons.append(button)
+        self._tabs.append(tab)
+        panel = self._create_panel(tab)
+        panel.setMinimumWidth(self._panel_width)
+        panel.hide()
+        self._panels.append(panel)
+
+    def _add_plus_button(self) -> None:
+        assert self._tabs_container_layout is not None
+        self._add_button = QPushButton("+")
+        self._add_button.setObjectName("tabButton")
+        self._add_button.setFixedSize(42, 42)
+        self._add_button.setStyleSheet(
+            """
+            QPushButton#tabButton {
+                background-color: rgba(255, 255, 255, 0.92);
+                border: 1px solid rgba(0,0,0,0.55);
+                border-radius: 10px;
+                font-size: 16px;
+                font-weight: bold;
+            }
+            QPushButton#tabButton:hover {
+                background-color: rgba(255,255,255,0.98);
+            }
+            """
+        )
+        self._add_button.clicked.connect(self._handle_add_tab)
+        # Tabs in alto, bottone + in basso
+        self._tabs_container_layout.addStretch(1)
+        self._tabs_container_layout.addWidget(self._add_button, 0, Qt.AlignHCenter | Qt.AlignBottom)
+
+    def _handle_add_tab(self) -> None:
+        self._tab_counter += 1
+        accent = self._accent_palette[(self._tab_counter - 1) % len(self._accent_palette)]
+        tab = TabDefinition(
+            f"Scheda {self._tab_counter}",
+            "Nuova scheda vuota.",
+            accent,
+            self._panel_width,
+        )
+        self._add_tab(tab)
+
+    def _handle_tab_clicked(self, index: int) -> None:
+        if not (0 <= index < len(self._panels)):
+            return
+        panel = self._panels[index]
+        button = self._tab_buttons[index]
+
+        if panel.isVisible():
+            self._close_tab(index)
+            return
+
+        self._open_tab(index)
+
+    def _open_tab(self, index: int) -> None:
+        assert self._splitter is not None
+        panel = self._panels[index]
+        button = self._tab_buttons[index]
+        button.setChecked(True)
+        desired_width = self._tabs[index].area.width() if self._tabs[index].area else self._tabs[index].preferred_width
+        panel.setMinimumWidth(desired_width)
+        panel.setMaximumWidth(desired_width)
+        if self._splitter.indexOf(panel) == -1:
+            self._splitter.addWidget(panel)
+            # Dopo l'inserimento, ridistribuiamo le dimensioni dando larghezza base al nuovo.
+            sizes = self._splitter.sizes()
+            sizes.append(desired_width)
+            self._splitter.setSizes(sizes)
+        panel.show()
+        self._apply_area_if_single(index)
+        self._update_width()
+
+    def _close_tab(self, index: int) -> None:
+        assert self._splitter is not None
+        panel = self._panels[index]
+        button = self._tab_buttons[index]
+        button.setChecked(False)
+        panel.hide()
+        idx = self._splitter.indexOf(panel)
+        if idx != -1:
+            panel.setParent(None)
+        self._update_width()
+
+    def _update_width(self) -> None:
+        """Adatta la larghezza al numero di pannelli aperti."""
+        assert self._splitter is not None
+        open_count = sum(1 for p in self._panels if p.isVisible())
+        if open_count == 0:
+            width = self._collapsed_width + 16
+        else:
+            handle_w = self._splitter.handleWidth()
+            total_panels = sum(size for size in self._splitter.sizes()) or sum(
+                t.preferred_width for t, p in zip(self._tabs, self._panels) if p.isVisible()
+            )
+            width = self._collapsed_width + total_panels + handle_w * max(0, open_count - 1) + 20
+        self.setFixedWidth(width)
+        self._align_to_right()
+
+    def _apply_area_if_single(self, index: int) -> None:
+        """Se solo questa scheda è aperta e ha un'area preferita, posiziona e dimensiona la finestra."""
+        tab = self._tabs[index]
+        if tab.area is None:
+            return
+        open_panels = [p for p in self._panels if p.isVisible()]
+        if len(open_panels) != 1:
+            return
+        area = tab.area
+        # Adatta dimensioni pannello e finestra all'area scelta
+        self._panels[index].setMinimumSize(area.width(), area.height())
+        self._panels[index].setMaximumSize(area.width(), area.height())
+        self.setFixedHeight(area.height() + 40)
+        # Posiziona la finestra in modo che il pannello inizi all'area.x, tenendo conto della colonna linguette
+        self.move(area.x() - self._collapsed_width, area.y())
+
+    def _align_to_right(self) -> None:
+        """Allinea la finestra al bordo destro dello schermo corrente (senza distanze)."""
+        screen_geo = self.screen().geometry()
+        # Usa la geometria disponibile dello schermo per aderire al bordo destro
+        screen_geo = self.screen().availableGeometry()
+        x = screen_geo.right() - self.width() + 1
+        y = self.y() or screen_geo.height() // 4
+        self.move(x, y)
+
+    def _open_preferences(self, index: int) -> None:
+        if not (0 <= index < len(self._tabs)):
+            return
+        tab = self._tabs[index]
+        dialog = TabPreferencesDialog(self, tab)
+        if dialog.exec() == QDialog.Accepted:
+            # Aggiorna dati tab
+            tab.title = dialog.name or tab.title
+            tab.accent = dialog.color
+            tab.preferred_width = dialog.preferred_width
+            tab.area = dialog.area or tab.area
+            # Aggiorna UI
+            button = self._tab_buttons[index]
+            button.setText(tab.title)
+            button.setStyleSheet(self._tab_style(tab.accent))
+            panel = self._panels[index]
+            panel.setMinimumWidth(tab.preferred_width)
+            panel.setMaximumWidth(tab.preferred_width)
+            panel.update_accent(tab.accent)
+            self._update_width()
+
+    def _tab_style(self, accent: str) -> str:
+        return f"""
+        QPushButton#tabButton {{
+            background-color: {accent}CC;
+            border: 2px solid rgba(0, 0, 0, 0.75);
+            border-radius: 12px 0 0 12px;
+            padding: 8px 6px;
+            text-align: center;
+            color: #0f1113;
+            font-weight: 700;
+            margin-right: -1px;
+        }}
+        QPushButton#tabButton:hover {{
+            background-color: {accent}E6;
+        }}
+        QPushButton#tabButton:checked {{
+            background-color: {accent}F2;
+            border: 2px solid rgba(0, 0, 0, 0.9);
+            border-right: 0px;
+        }}
+        """
+
+
+class VerticalTabButton(QPushButton):
+    """Pulsante con testo ruotato verticalmente."""
+
+    def sizeHint(self) -> QSize:  # type: ignore[override]
+        base = super().sizeHint()
+        # Invertiamo larghezza/altezza perché ruotiamo il contenuto di 90 gradi.
+        return QSize(base.height(), base.width())
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+
+        painter = QPainter(self)
+        painter.translate(self.width() / 2, self.height() / 2)
+        painter.rotate(90)
+        painter.translate(-self.height() / 2, -self.width() / 2)
+
+        rotated_rect = QRect(0, 0, self.height(), self.width())
+        option.rect = rotated_rect
+        self.style().drawControl(QStyle.CE_PushButton, option, painter, self)
+
+
+class TabPreferencesDialog(QDialog):
+    """Dialog per modificare nome, colore e dimensione preferita della scheda."""
+
+    def __init__(self, parent: QWidget, tab: TabDefinition) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Preferenze scheda")
+        self._tab = tab
+        self._color = QColor(tab.accent)
+        self._area: Optional[QRect] = tab.area
+
+        layout = QFormLayout(self)
+
+        self._name_edit = QLineEdit(tab.title)
+        self._color_button = QPushButton("Scegli colore")
+        self._color_button.clicked.connect(self._choose_color)
+        self._width_spin = QSpinBox()
+        self._width_spin.setRange(180, 800)
+        self._width_spin.setValue(tab.preferred_width)
+        self._area_button = QPushButton("Definisci area sul desktop")
+        self._area_button.clicked.connect(self._choose_area)
+
+        layout.addRow("Nome", self._name_edit)
+        layout.addRow("Colore", self._color_button)
+        layout.addRow("Larghezza (px)", self._width_spin)
+        layout.addRow("Posizione/area", self._area_button)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _choose_color(self) -> None:
+        color = QColorDialog.getColor(self._color, self, "Seleziona colore")
+        if color.isValid():
+            self._color = color
+
+    @property
+    def name(self) -> str:
+        return self._name_edit.text().strip()
+
+    @property
+    def color(self) -> str:
+        return self._color.name()
+
+    @property
+    def preferred_width(self) -> int:
+        return self._width_spin.value()
+
+    @property
+    def area(self) -> Optional[QRect]:
+        return self._area
+
+    def _choose_area(self) -> None:
+        overlay = AreaSelectionOverlay(self.parent())
+        rect = overlay.select_area()
+        if rect:
+            self._area = rect
+class TabPanel(QFrame):
+    """Pannello che accetta drag&drop di file/icone e li elenca."""
+
+    def __init__(self, accent_color: str) -> None:
+        super().__init__()
+        self.setObjectName("tabPanel")
+        self.setAcceptDrops(True)
+
+        self._layout = QVBoxLayout(self)
+        self._layout.setContentsMargins(20, 20, 20, 20)
+        self._layout.setSpacing(12)
+
+        self.header_layout = QVBoxLayout()
+        self.header_layout.setSpacing(4)
+
+        self._list = IconListWidget()
+        self._list.setStyleSheet(
+            """
+            QListWidget {
+                background: rgba(255, 255, 255, 0.10);
+                border: 1px dashed rgba(0, 0, 0, 0.35);
+            }
+            QListWidget::item {
+                padding: 6px;
+            }
+            QListWidget::item:selected {
+                background: rgba(0, 0, 0, 0.08);
+            }
+            """
+        )
+        self._list.setMinimumHeight(260)
+
+        hint = QLabel("Trascina qui le icone/file dal desktop.")
+        hint.setStyleSheet("color: rgba(0, 0, 0, 0.75);")
+
+        self._layout.addLayout(self.header_layout)
+        self._layout.addWidget(hint)
+        self._layout.addWidget(self._list)
+
+        # Colora il pannello secondo l'accento (leggera tinta).
+        self.update_accent(accent_color)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # type: ignore[override]
+        if event.mimeData().hasUrls() or event.mimeData().hasFormat(IconListWidget.MIME_TYPE):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event: QDragEnterEvent) -> None:  # type: ignore[override]
+        if event.mimeData().hasUrls() or event.mimeData().hasFormat(IconListWidget.MIME_TYPE):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event: QDropEvent) -> None:  # type: ignore[override]
+        md = event.mimeData()
+        copy_action = bool(event.keyboardModifiers() & Qt.ShiftModifier)
+
+        if md.hasFormat(IconListWidget.MIME_TYPE):
+            data = bytes(md.data(IconListWidget.MIME_TYPE)).decode("utf-8")
+            paths = [p for p in data.split("|") if p]
+            for path in paths:
+                self._list.add_path(path)
+            event.setDropAction(Qt.CopyAction if copy_action else Qt.MoveAction)
+            event.accept()
+            return
+
+        if md.hasUrls():
+            added = False
+            for url in md.urls():
+                path = self._to_local_path(url)
+                if path:
+                    self._list.add_path(path)
+                    added = True
+            if added:
+                event.acceptProposedAction()
+            else:
+                event.ignore()
+            return
+
+        event.ignore()
+
+    @staticmethod
+    def _to_local_path(url: QUrl) -> Optional[str]:
+        if url.isLocalFile():
+            return url.toLocalFile()
+        return None
+
+    def update_accent(self, accent_color: str) -> None:
+        self.setStyleSheet(
+            f"""
+            QFrame#tabPanel {{
+                background-color: {accent_color}20;
+                border: 1px solid rgba(0, 0, 0, 0.45);
+                border-radius: 14px;
+            }}
+            """
+        )
+
+class IconListWidget(QListWidget):
+    """Lista di icone che supporta drag interno tra pannelli e copia con SHIFT."""
+
+    MIME_TYPE = "application/x-finestra-paths"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setAcceptDrops(True)
+        self.setDragEnabled(True)
+        self.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.setDragDropMode(QAbstractItemView.DragDrop)
+        self.setDefaultDropAction(Qt.MoveAction)
+        self.setIconSize(QSize(48, 48))
+        self.setUniformItemSizes(True)
+        self._icon_provider = QFileIconProvider()
+
+    def add_path(self, path: str) -> None:
+        name = os.path.basename(path)
+        item = QListWidgetItem(name)
+        item.setToolTip(path)
+        item.setIcon(self._icon_for_path(path))
+        self.addItem(item)
+
+    def mimeData(self, items) -> QMimeData:  # type: ignore[override]
+        md = QMimeData()
+        paths = [i.toolTip() for i in items if i.toolTip()]
+        payload = "|".join(paths)
+        md.setData(self.MIME_TYPE, payload.encode("utf-8"))
+        return md
+
+    def startDrag(self, supportedActions: Qt.DropActions) -> None:  # type: ignore[override]
+        items = self.selectedItems()
+        if not items:
+            return
+        md = self.mimeData(items)
+        drag = QDrag(self)
+        drag.setMimeData(md)
+        # Usa l'icona del primo elemento come anteprima di drag.
+        if items[0].icon() and not items[0].icon().isNull():
+            drag.setPixmap(items[0].icon().pixmap(self.iconSize()))
+        drag.exec(supportedActions, Qt.MoveAction)
+
+    def _icon_for_path(self, path: str) -> QIcon:
+        return self._icon_provider.icon(QFileInfo(path))
+
+
+class AreaSelectionOverlay(QWidget):
+    """Overlay a schermo intero per selezionare un rettangolo sul desktop."""
+
+    selection_made = Signal(QRect)
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent, Qt.Window | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self.setWindowModality(Qt.ApplicationModal)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self._origin: Optional[QPoint] = None
+        self._current_rect: Optional[QRect] = None
+        self._done_rect: Optional[QRect] = None
+        self.showFullScreen()
+
+    def select_area(self) -> Optional[QRect]:
+        self.exec()
+        return self._done_rect
+
+    def exec(self) -> None:
+        super().show()
+        loop = QEventLoop()
+        self.selection_made.connect(lambda rect: loop.quit())
+        loop.exec()
+
+    def mousePressEvent(self, event) -> None:  # type: ignore[override]
+        self._origin = event.position().toPoint()
+        self._current_rect = QRect(self._origin, QSize())
+        self.update()
+
+    def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
+        if self._origin is None:
+            return
+        self._current_rect = QRect(self._origin, event.position().toPoint()).normalized()
+        self.update()
+
+    def mouseReleaseEvent(self, event) -> None:  # type: ignore[override]
+        if self._origin is None:
+            return
+        self._done_rect = QRect(self._origin, event.position().toPoint()).normalized()
+        self.selection_made.emit(self._done_rect)
+        self.close()
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(0, 0, 0, 80))
+        if self._current_rect:
+            painter.setPen(QColor(255, 255, 255, 200))
+            painter.setBrush(QColor(0, 120, 215, 80))
+            painter.drawRect(self._current_rect)
